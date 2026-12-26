@@ -1,0 +1,267 @@
+
+import sqlite3
+import telebot
+import json
+import requests
+import os
+from urllib.parse import quote
+
+# Вставь сюда НОВЫЙ токен от BotFather
+TOKEN = "ВСТАВЬ_НОВЫЙ_ТОКЕН"
+
+bot = telebot.TeleBot(TOKEN)
+
+DB_NAME = "cache.db"
+
+def init_db():
+    con = sqlite3.connect(DB_NAME)
+    cur = con.cursor()
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS Countries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT UNIQUE,
+            date TEXT,
+            data TEXT
+        )
+    """)
+
+    # Поддержка старой версии твоей базы
+    columns = [
+        row[1] for row in cur.execute(
+            "PRAGMA table_info(Countries)"
+        ).fetchall()
+    ]
+
+    if "data" not in columns:
+        cur.execute("ALTER TABLE Countries ADD COLUMN data TEXT")
+
+    con.commit()
+    con.close()
+
+
+# 2. Получение страны из базы
+def get_country(name):
+    con = sqlite3.connect(DB_NAME)
+    cur = con.cursor()
+
+    result = cur.execute(
+        "SELECT data FROM Countries WHERE name = ?",
+        (name,)
+    ).fetchone()
+
+    con.close()
+
+    if result and result[0]:
+        return json.loads(result[0])
+
+    return None
+
+
+# 3. Сохранение страны
+def save_country(name, data):
+    con = sqlite3.connect(DB_NAME)
+    cur = con.cursor()
+
+    cur.execute("""
+        INSERT INTO Countries (name, data)
+        VALUES (?, ?)
+        ON CONFLICT(name) DO UPDATE SET data = excluded.data
+    """, (name, json.dumps(data, ensure_ascii=False)))
+
+    con.commit()
+    con.close()
+
+
+# 4. Получение информации из API
+def get_country_from_api(name):
+
+    # Переводим название страны на английский
+    translation_url = "https://api.mymemory.translated.net/get"
+
+    translation = requests.get(
+        translation_url,
+        params={
+            "q": name,
+            "langpair": "ru|en"
+        },
+        timeout=15
+    )
+
+    translation.raise_for_status()
+
+    translated_name = translation.json()[
+        "responseData"
+    ]["translatedText"]
+
+    translated_name = translated_name.strip()
+
+    # Получаем информацию о стране
+    country_url = (
+        "https://restcountries.com/v3.1/name/"
+        + quote(translated_name, safe="")
+    )
+
+    response = requests.get(
+        country_url,
+        params={
+            "fields": "name,capital,population,flags,flag"
+        },
+        timeout=15
+    )
+
+    response.raise_for_status()
+
+    countries = response.json()
+
+    if not countries:
+        raise ValueError("Страна не найдена")
+
+    country = countries[0]
+
+    main_info = {
+        "capital": (
+            country.get("capital") or ["Неизвестно"]
+        )[0],
+        "population": country.get("population", 0),
+        "flag": country.get("flags", {}).get("png", ""),
+        "em": country.get("flag", "🌍")
+    }
+
+    return main_info
+
+
+# 5. Отображение информации
+def show_country(message, cname, data):
+
+    info = (
+        f"Страна: {data['em']} {cname}\n"
+        f"Столица: {data['capital']}\n"
+        f"Население: {data['population']:,}".replace(",", " ")
+    )
+
+    flag = data.get("flag")
+
+    if flag:
+        bot.send_photo(
+            message.chat.id,
+            flag,
+            caption=info
+        )
+    else:
+        bot.send_message(message.chat.id, info)
+
+
+# 6. Обработка введённой страны
+def process_country(message):
+
+    cname = message.text.strip().title()
+
+    if not cname:
+        bot.send_message(
+            message.chat.id,
+            "Введите название страны."
+        )
+        return
+
+    # Сначала проверяем базу
+    data = get_country(cname)
+
+    if data:
+        show_country(message, cname, data)
+        return
+
+    bot.send_message(
+        message.chat.id,
+        "Ищу информацию о стране..."
+    )
+
+    try:
+        # Если в базе нет, обращаемся к API
+        data = get_country_from_api(cname)
+
+        # Сохраняем результат
+        save_country(cname, data)
+
+        # Показываем результат
+        show_country(message, cname, data)
+
+    except requests.RequestException:
+        bot.send_message(
+            message.chat.id,
+            "Ошибка подключения к интернету или API."
+        )
+
+    except Exception as e:
+        print("Ошибка:", e)
+
+        bot.send_message(
+            message.chat.id,
+            "Не удалось найти страну. "
+            "Проверьте название и попробуйте ещё раз."
+        )
+
+
+# 7. Запуск бота
+@bot.message_handler(commands=["start"])
+def start_handler(message):
+
+    keyboard = telebot.types.InlineKeyboardMarkup()
+
+    country_button = telebot.types.InlineKeyboardButton(
+        "🌍 Узнать страну",
+        callback_data="country"
+    )
+
+    keyboard.add(country_button)
+
+    bot.send_message(
+        message.chat.id,
+        "Привет! Я бот-справочник стран.\n"
+        "Нажми кнопку или отправь /country.",
+        reply_markup=keyboard
+    )
+
+
+# 8. Команда country
+@bot.message_handler(commands=["country"])
+def country_handler(message):
+
+    msg = bot.send_message(
+        message.chat.id,
+        "Введите название страны:"
+    )
+
+    bot.register_next_step_handler(
+        msg,
+        process_country
+    )
+
+
+# 9. Обработка нажатия кнопки
+@bot.callback_query_handler(
+    func=lambda callback: callback.data == "country"
+)
+def country_callback_handler(callback):
+
+    bot.answer_callback_query(callback.id)
+
+    msg = bot.send_message(
+        callback.message.chat.id,
+        "Введите название страны:"
+    )
+
+    bot.register_next_step_handler(
+        msg,
+        process_country
+    )
+
+
+# 10. Запуск программы
+if __name__ == "__main__":
+
+    init_db()
+
+    print("Бот успешно запущен!")
+
+    bot.infinity_polling(skip_pending=True)
